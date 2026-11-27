@@ -88,6 +88,24 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  int weight;           // Requested scheduler weight, 1 through 10
+  uint64 run_ticks;     // Timer ticks observed while running (user or kernel)
+  uint64 dispatches;    // Number of scheduler dispatches
+
+  // Measurement for schedlab, written only by sched_ready, sched_dispatch
+  // and sched(). Policies must not use these fields to decide.
+  uint64 cpu_us;            // Exact CPU time, in microseconds
+  uint64 run_start;         // r_time() when the current turn started
+  uint64 ready_since;       // r_time() when the process became RUNNABLE
+  int ready_reason;         // READY_NEW, READY_PREEMPT or READY_WAKE
+  uint64 wake_count;        // Dispatches that followed a wakeup
+  uint64 wake_wait_us;      // Total wait after wakeups
+  uint64 wake_wait_max_us;  // Longest wait after a wakeup
+  uint64 ready_wait_max_us; // Longest wait in RUNNABLE, for any reason
+
+  uint pause_until;         // pause(n) wakes the process once, at this tick
+
+  // Policy state: add the fields your policies need below this line.
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

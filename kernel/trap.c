@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "policy.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -82,8 +83,13 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
-    yield();
+  if (which_dev == 2) {
+    acquire(&p->lock);
+    p->run_ticks++;
+    release(&p->lock);
+    if (policy_tick(p))
+      yield();
+  }
 
   prepare_return();
 
@@ -154,8 +160,14 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
-    yield();
+  if (which_dev == 2 && myproc() != 0) {
+    struct proc *p = myproc();
+    acquire(&p->lock);
+    p->run_ticks++;
+    release(&p->lock);
+    if (policy_tick(p))
+      yield();
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.

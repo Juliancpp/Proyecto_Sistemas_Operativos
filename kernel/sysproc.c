@@ -6,6 +6,8 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "schedstat.h"
+#include "policy.h"
 
 uint64
 sys_exit(void)
@@ -75,6 +77,8 @@ sys_pause(void)
     n = 0;
   acquire(&tickslock);
   ticks0 = ticks;
+  // Wake once when the pause ends, not at every tick (see wakeup).
+  myproc()->pause_until = ticks0 + n;
   while (ticks - ticks0 < n) {
     if (killed(myproc())) {
       release(&tickslock);
@@ -106,4 +110,46 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_setweight(void)
+{
+  int weight;
+  struct proc *p = myproc();
+
+  argint(0, &weight);
+  if (weight < 1 || weight > 10)
+    return -1;
+  acquire(&p->lock);
+  int old = p->weight;
+  p->weight = weight;
+  policy_weight(p, old);
+  release(&p->lock);
+  return 0;
+}
+
+uint64
+sys_getschedstat(void)
+{
+  uint64 addr;
+  struct schedstat stat;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  acquire(&p->lock);
+  stat.pid = p->pid;
+  stat.weight = p->weight;
+  stat.run_ticks = p->run_ticks;
+  stat.dispatches = p->dispatches;
+  stat.now_us = SCHED_NOW_US();
+  stat.cpu_us = p->cpu_us + (stat.now_us - p->run_start);
+  stat.wake_count = p->wake_count;
+  stat.wake_wait_us = p->wake_wait_us;
+  stat.wake_wait_max_us = p->wake_wait_max_us;
+  stat.ready_wait_max_us = p->ready_wait_max_us;
+  release(&p->lock);
+  if (copyout(p->pagetable, addr, (char *)&stat, sizeof(stat)) < 0)
+    return -1;
+  return 0;
 }

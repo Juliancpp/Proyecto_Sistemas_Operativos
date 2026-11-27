@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "policy.h"
 
 struct cpu cpus[NCPU];
 
@@ -51,6 +52,7 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  policy_init();
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -124,6 +126,13 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->weight = 1;
+  p->run_ticks = 0;
+  p->dispatches = 0;
+  p->cpu_us = p->run_start = p->ready_since = 0;
+  p->ready_reason = 0;
+  p->wake_count = p->wake_wait_us = p->wake_wait_max_us = 0;
+  p->ready_wait_max_us = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -163,6 +172,13 @@ freeproc(struct proc *p)
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
+  p->weight = 0;
+  p->run_ticks = 0;
+  p->dispatches = 0;
+  p->cpu_us = p->run_start = p->ready_since = 0;
+  p->ready_reason = 0;
+  p->wake_count = p->wake_wait_us = p->wake_wait_max_us = 0;
+  p->ready_wait_max_us = 0;
   p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -226,7 +242,7 @@ userinit(void)
 
   p->cwd = namei("/");
 
-  p->state = RUNNABLE;
+  sched_ready(p, READY_NEW);
 
   release(&p->lock);
 }
@@ -279,6 +295,9 @@ kfork(void)
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
+  // A child inherits its parent's requested scheduler weight.
+  np->weight = p->weight;
+
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
@@ -299,7 +318,7 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
-  np->state = RUNNABLE;
+  sched_ready(np, READY_NEW);
   release(&np->lock);
 
   return pid;
@@ -414,6 +433,37 @@ kwait(uint64 addr)
   }
 }
 
+// Every change to RUNNABLE goes through here. p->lock must be held.
+// It records the time for schedlab, then tells the policy.
+void
+sched_ready(struct proc *p, int reason)
+{
+  p->state = RUNNABLE;
+  p->ready_since = SCHED_NOW_US();
+  p->ready_reason = reason;
+  policy_ready(p, reason);
+}
+
+// Call right after setting p->state = RUNNING, with p->lock held,
+// before swtch. It counts the dispatch and the wait that just ended.
+void
+sched_dispatch(struct proc *p)
+{
+  uint64 now = SCHED_NOW_US();
+  uint64 wait = now - p->ready_since;
+  p->dispatches++;
+  p->run_start = now;
+  if (wait > p->ready_wait_max_us)
+    p->ready_wait_max_us = wait;
+  if (p->ready_reason == READY_WAKE) {
+    p->wake_count++;
+    p->wake_wait_us += wait;
+    if (wait > p->wake_wait_max_us)
+      p->wake_wait_max_us = wait;
+  }
+  policy_dispatch(p);
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -445,6 +495,7 @@ scheduler(void)
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
+        sched_dispatch(p);
         c->proc = p;
         swtch(&c->context, &p->context);
 
@@ -484,6 +535,11 @@ sched(void)
   if (intr_get())
     panic("sched interruptible");
 
+  uint64 used = SCHED_NOW_US() - p->run_start;
+  p->cpu_us += used;
+  policy_stop(p, used, p->state == RUNNABLE ? STOP_YIELD :
+              p->state == SLEEPING ? STOP_SLEEP : STOP_EXIT);
+
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);
   mycpu()->intena = intena;
@@ -495,7 +551,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
-  p->state = RUNNABLE;
+  sched_ready(p, READY_PREEMPT);
   sched();
   release(&p->lock);
 }
@@ -578,8 +634,11 @@ wakeup(void *chan)
   for (p = proc; p < &proc[NPROC]; p++) {
     if (p != myproc()) {
       acquire(&p->lock);
-      if (p->state == SLEEPING && p->chan == chan) {
-        p->state = RUNNABLE;
+      // A pause wakes only when its last tick arrives. clockintr holds
+      // tickslock here, so ticks and pause_until are stable.
+      if (p->state == SLEEPING && p->chan == chan &&
+          !(chan == &ticks && (int)(ticks - p->pause_until) < 0)) {
+        sched_ready(p, READY_WAKE);
       }
       release(&p->lock);
     }
@@ -600,7 +659,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
-        p->state = RUNNABLE;
+        sched_ready(p, READY_WAKE);
       }
       release(&p->lock);
       return 0;

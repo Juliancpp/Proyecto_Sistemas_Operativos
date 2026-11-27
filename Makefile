@@ -13,6 +13,7 @@ OBJS = \
   $K/main.o \
   $K/vm.o \
   $K/proc.o \
+  $K/policy.o \
   $K/swtch.o \
   $K/trampoline.o \
   $K/trap.o \
@@ -60,7 +61,7 @@ LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
-CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
+CFLAGS = -Wall -Werror -Wno-unused-but-set-variable -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
 CFLAGS += -MD
@@ -74,6 +75,33 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
+
+# Scheduler policy for the CMP4003 Proyecto: make POLICY=<name> IMPROVED=<0|1>
+POLICY ?= rr
+IMPROVED ?= 0
+POLICY_rr = 0
+POLICY_lottery = 1
+POLICY_stride = 2
+POLICY_mlfq = 3
+ifeq ($(filter $(POLICY),rr lottery stride mlfq),)
+$(error POLICY must be rr, lottery, stride or mlfq)
+endif
+ifeq ($(filter $(IMPROVED),0 1),)
+$(error IMPROVED must be 0 or 1)
+endif
+ifeq ($(POLICY),rr)
+ifeq ($(IMPROVED),1)
+$(error rr is the baseline and has no improved build)
+endif
+endif
+CFLAGS += -DSCHED_POLICY=$(POLICY_$(POLICY)) -DSCHED_IMPROVED=$(IMPROVED)
+SCHED_CONFIG := $(POLICY)$(if $(filter 1,$(IMPROVED)),+mejora,)
+CFLAGS += -DSCHED_CONFIG='"$(SCHED_CONFIG)"'
+
+# Rebuild everything when the configuration changes.
+.sched-config: FORCE
+	@echo '$(SCHED_CONFIG)' | cmp -s - $@ || echo '$(SCHED_CONFIG)' > $@
+FORCE:
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
@@ -85,6 +113,8 @@ CFLAGS += -fno-pie -nopie
 endif
 
 LDFLAGS = -z max-page-size=4096
+
+$(OBJS) $U/schedlab.o: .sched-config
 
 $K/kernel: $(OBJS) $K/kernel.ld
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
@@ -146,9 +176,17 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\
+	$U/_schedcheck\
+	$U/_schedlab\
+	$U/_schedrun\
+	$U/_schedfinish\
+	$U/_schedprobe\
+	$U/_schedstate\
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+SCENARIOS = $(wildcard *.sc)
+
+fs.img: mkfs/mkfs README $(UPROGS) $(SCENARIOS)
+	mkfs/mkfs fs.img README $(UPROGS) $(SCENARIOS)
 
 -include kernel/*.d user/*.d
 
