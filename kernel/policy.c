@@ -1,8 +1,4 @@
-// Scheduler policy hooks for the CMP4003 Proyecto.
-//
-// The starter versions keep xv6's behaviour: every policy acts like rr.
-// Write your policies here and in the selection loop of scheduler()
-// (kernel/proc.c). Use #if SCHED_POLICY == ... and SCHED_IMPROVED.
+// Hooks de las politicas del proyecto CMP4003.
 
 #include "types.h"
 #include "param.h"
@@ -13,41 +9,80 @@
 #include "defs.h"
 #include "policy.h"
 
-// Called once from procinit, before any process exists.
+#if SCHED_POLICY == SCHED_STRIDE
+#define STRIDE_CONSTANTE 1000000ULL
+
+// Orden de locks: p->lock -> nivel_lock.
+// Nunca se toma un p->lock mientras se sostiene nivel_lock.
+// nivel_lock siempre se libera antes de swtch.
+static struct spinlock nivel_lock;
+static uint64 nivel_stride;
+#endif
+
 void
 policy_init(void)
 {
+#if SCHED_POLICY == SCHED_STRIDE
+  initlock(&nivel_lock, "stride_nivel");
+  nivel_stride = 0;
+#endif
 }
 
-// p has just become RUNNABLE. p->lock is held.
+// El proceso ya es RUNNABLE y su lock esta tomado.
 void
 policy_ready(struct proc *p, int reason)
 {
+#if SCHED_POLICY == SCHED_STRIDE
+  if (reason == READY_NEW || reason == READY_WAKE) {
+    acquire(&nivel_lock);
+
+    if (reason == READY_NEW) {
+      // Reinicia tambien el estado de una entrada reutilizada.
+      p->stride_pass = nivel_stride;
+    } else if (p->stride_pass < nivel_stride) {
+      // Dormir no acumula credito ilimitado.
+      p->stride_pass = nivel_stride;
+    }
+
+    release(&nivel_lock);
+  }
+#endif
 }
 
-// The scheduler has chosen p and set it RUNNING. p->lock is held.
+// El proceso ya es RUNNING y su lock esta tomado.
 void
 policy_dispatch(struct proc *p)
 {
+#if SCHED_POLICY == SCHED_STRIDE
+  acquire(&nivel_lock);
+
+  // Mantener una referencia que no retrocede entre CPUs.
+  if (p->stride_pass > nivel_stride)
+    nivel_stride = p->stride_pass;
+
+  release(&nivel_lock);
+#endif
 }
 
-// p has just left the CPU after used_us microseconds in this turn.
-// p->lock is held and p->state is already RUNNABLE, SLEEPING or ZOMBIE.
+// Cobro de un salto completo por turno, incluso si fue corto.
 void
 policy_stop(struct proc *p, uint64 used_us, int why)
 {
+#if SCHED_POLICY == SCHED_STRIDE
+  p->stride_pass += STRIDE_CONSTANTE / p->weight;
+#endif
 }
 
-// Timer tick while p runs. No lock is held. Return 1 to make p yield
-// the CPU now, 0 to let it keep running until the next tick.
+// Stride original entrega la CPU en cada tick.
 int
 policy_tick(struct proc *p)
 {
   return 1;
 }
 
-// setweight changed p->weight from old_weight. p->lock is held.
 void
 policy_weight(struct proc *p, int old_weight)
 {
+  // Se conserva pass. El siguiente cobro usa p->weight,
+  // que ya contiene el nuevo peso.
 }
