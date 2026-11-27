@@ -99,7 +99,53 @@ class RoundRobin(Policy):
         return chosen
 
 
-POLICIES = {"rr": RoundRobin}
+class Stride(Policy):
+    """Stride original: cobra un salto completo por turno."""
+    name = "stride"
+    CONSTANTE = 1_000_000
+
+    def __init__(self, rng):
+        super().__init__(rng)
+        self.nivel = 0
+
+    def on_ready(self, p, reason, now):
+        if "stride_pass" not in p.ext or reason == "new":
+            # Un proceso nuevo empieza en el nivel actual.
+            p.ext["stride_pass"] = self.nivel
+        elif reason == "wake":
+            # Dormir no permite acumular crédito ilimitado.
+            # Si tenía un avance mayor, lo conserva.
+            p.ext["stride_pass"] = max(
+                p.ext["stride_pass"], self.nivel
+            )
+
+    def pick(self, ready, now):
+        # En empates, elegir el índice menor hace reproducible
+        # la decisión.
+        elegido = min(
+            ready,
+            key=lambda p: (p.ext["stride_pass"], p.idx)
+        )
+        self.nivel = elegido.ext["stride_pass"]
+        return elegido
+
+    def on_stop(self, p, used_ms, reason, now):
+        # La versión original cobra un turno completo,
+        # aunque el proceso haya usado solo una fracción.
+        salto = self.CONSTANTE // p.weight
+        p.ext["stride_pass"] += salto
+
+    def on_weight(self, p, old, new, now):
+        # El simulador ya actualizó p.weight.
+        # El siguiente cobro utilizará el peso nuevo.
+        # Se conserva el avance acumulado.
+        pass
+
+
+POLICIES = {
+    "rr": RoundRobin,
+    "stride": Stride,
+}
 
 
 def parse(path):
