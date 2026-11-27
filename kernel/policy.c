@@ -39,6 +39,7 @@ policy_ready(struct proc *p, int reason)
     if (reason == READY_NEW) {
       // Reinicia tambien el estado de una entrada reutilizada.
       p->stride_pass = nivel_stride;
+      p->stride_resto = 0;
     } else if (p->stride_pass < nivel_stride) {
       // Dormir no acumula credito ilimitado.
       p->stride_pass = nivel_stride;
@@ -64,12 +65,24 @@ policy_dispatch(struct proc *p)
 #endif
 }
 
-// Cobro de un salto completo por turno, incluso si fue corto.
+// Cobra un turno completo o su duracion proporcional.
 void
 policy_stop(struct proc *p, uint64 used_us, int why)
 {
 #if SCHED_POLICY == SCHED_STRIDE
-  p->stride_pass += STRIDE_CONSTANTE / p->weight;
+  uint64 salto = STRIDE_CONSTANTE / p->weight;
+
+#if SCHED_IMPROVED
+  // Un tick de referencia equivale a 100000 microsegundos.
+  // El resto conserva las fracciones entre turnos.
+  uint64 numerador = salto * used_us + p->stride_resto;
+
+  p->stride_pass += numerador / 100000ULL;
+  p->stride_resto = numerador % 100000ULL;
+#else
+  p->stride_pass += salto;
+#endif
+
 #endif
 }
 

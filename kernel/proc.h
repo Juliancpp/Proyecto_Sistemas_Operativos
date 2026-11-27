@@ -107,7 +107,8 @@ struct proc {
 
   // Policy state: add the fields your policies need below this line.
 
-  uint64 stride_pass; // Avance acumulado de Stride; protegido por p->lock.
+  uint64 stride_pass; // Avance acumulado; protegido por p->lock.
+  uint64 stride_resto; // Fraccion pendiente del cobro proporcional.
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 

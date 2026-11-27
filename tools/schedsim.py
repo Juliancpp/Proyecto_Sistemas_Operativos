@@ -141,10 +141,18 @@ class Stride(Policy):
         # Se conserva el avance acumulado.
         pass
 
+class StrideMejora(Stride):
+    """Cobra el avance proporcionalmente a la duracion del turno."""
+    name = "stride+mejora"
+
+    def on_stop(self, p, used_ms, reason, now):
+        salto = self.CONSTANTE // p.weight
+        p.ext["stride_pass"] += salto * used_ms / TICK_MS
 
 POLICIES = {
     "rr": RoundRobin,
     "stride": Stride,
+    "stride+mejora": StrideMejora,
 }
 
 
