@@ -485,7 +485,62 @@ scheduler(void)
 
     int found = 0;
 
-#if SCHED_POLICY == SCHED_STRIDE
+#if SCHED_POLICY == SCHED_LOTTERY
+    struct lottery_candidate {
+      struct proc *p;
+      int pid;
+      uint64 tickets;
+    } candidatos[NPROC];
+    int ncandidatos = 0;
+    uint64 total = 0;
+    uint64 now = SCHED_NOW_US();
+
+    // Snapshot: se toma un lock de proceso por vez y nunca se conservan dos.
+    // La revalidacion posterior impide despachar un slot reutilizado o tomado
+    // por otra CPU.
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        uint64 tickets = policy_lottery_tickets(p, now);
+        candidatos[ncandidatos].p = p;
+        candidatos[ncandidatos].pid = p->pid;
+        candidatos[ncandidatos].tickets = tickets;
+        ncandidatos++;
+        total += tickets;
+      }
+      release(&p->lock);
+    }
+
+    if (ncandidatos != 0) {
+      uint64 boleto = policy_lottery_below(total);
+      struct lottery_candidate *ganador = 0;
+
+      for (int i = 0; i < ncandidatos; i++) {
+        if (boleto < candidatos[i].tickets) {
+          ganador = &candidatos[i];
+          break;
+        }
+        boleto -= candidatos[i].tickets;
+      }
+
+      p = ganador->p;
+      acquire(&p->lock);
+      if (p->state != RUNNABLE || p->pid != ganador->pid) {
+        release(&p->lock);
+        continue;
+      }
+
+      p->state = RUNNING;
+      sched_dispatch(p);
+      c->proc = p;
+      // Aqui solo queda tomado p->lock, que sched() conserva hasta volver.
+      swtch(&c->context, &p->context);
+
+      c->proc = 0;
+      found = 1;
+      release(&p->lock);
+    }
+#elif SCHED_POLICY == SCHED_STRIDE
     struct proc *elegido = 0;
     uint64 menor_pass = 0;
     int elegido_pid = 0;

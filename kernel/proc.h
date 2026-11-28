@@ -24,6 +24,7 @@ struct cpu {
   struct context context; // swtch() here to enter scheduler().
   int noff;               // Depth of push_off() nesting.
   int intena;             // Were interrupts enabled before push_off()?
+  uint64 lottery_rng;     // Estado privado del PRNG de Lottery de esta CPU.
 };
 
 extern struct cpu cpus[NCPU];

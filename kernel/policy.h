@@ -39,5 +39,9 @@ void policy_stop(struct proc *p, uint64 used_us, int why);
 int  policy_tick(struct proc *p);
 void policy_weight(struct proc *p, int old_weight);
 
+// Solo se usa por el selector Lottery mientras p->lock esta tomado.
+uint64 policy_lottery_tickets(struct proc *p, uint64 now);
+uint64 policy_lottery_below(uint64 bound);
+
 // Microseconds from the RISC-V time counter (10 MHz in QEMU).
 #define SCHED_NOW_US() (r_time() / 10)

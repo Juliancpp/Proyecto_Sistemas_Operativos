@@ -19,6 +19,57 @@ static struct spinlock nivel_lock;
 static uint64 nivel_stride;
 #endif
 
+#if SCHED_POLICY == SCHED_LOTTERY
+// xorshift64* tiene un estado por CPU; scheduler() lo usa con interrupciones
+// deshabilitadas, de modo que ninguna otra CPU puede tocar ese estado.
+static uint64
+lottery_random(void)
+{
+  struct cpu *c = mycpu();
+  uint64 x = c->lottery_rng;
+
+  if (x == 0) {
+    // Semilla no nula distinta por CPU; no se requiere aleatoriedad criptografica.
+    x = 0x9e3779b97f4a7c15ULL ^ ((uint64)(cpuid() + 1) * 0xbf58476d1ce4e5b9ULL);
+  }
+  x ^= x >> 12;
+  x ^= x << 25;
+  x ^= x >> 27;
+  c->lottery_rng = x;
+  return x * 0x2545f4914f6cdd1dULL;
+}
+
+// Uniforme en [0, bound), sin el sesgo de usar directamente modulo.
+uint64
+policy_lottery_below(uint64 bound)
+{
+  uint64 r;
+  uint64 threshold = (0ULL - bound) % bound;
+
+  do {
+    r = lottery_random();
+  } while (r < threshold);
+  return r % bound;
+}
+
+uint64
+policy_lottery_tickets(struct proc *p, uint64 now)
+{
+  uint64 tickets = p->weight;
+
+#if SCHED_IMPROVED
+  // ready_since y now estan en microsegundos. Un sleep no acumula porque
+  // sched_ready reinicia ready_since en cada nueva entrada a RUNNABLE.
+  uint64 wait = now >= p->ready_since ? now - p->ready_since : 0;
+  uint64 bonus = wait / 200000ULL;
+  if (bonus > 10)
+    bonus = 10;
+  tickets += bonus;
+#endif
+  return tickets;
+}
+#endif
+
 void
 policy_init(void)
 {

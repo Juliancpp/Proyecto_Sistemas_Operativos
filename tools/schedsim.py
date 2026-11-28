@@ -99,6 +99,32 @@ class RoundRobin(Policy):
         return chosen
 
 
+class Lottery(Policy):
+    """Lottery: cada ticket del peso original participa en el sorteo."""
+    name = "lottery"
+
+    def tickets(self, p, now):
+        return p.weight
+
+    def pick(self, ready, now):
+        total = sum(self.tickets(p, now) for p in ready)
+        ganador = self.rng.randrange(total)
+        for p in ready:
+            ganador -= self.tickets(p, now)
+            if ganador < 0:
+                return p
+        raise AssertionError("sorteo de lottery sin ganador")
+
+
+class LotteryMejora(Lottery):
+    """Lottery con hasta diez tickets temporales por espera en RUNNABLE."""
+    name = "lottery+mejora"
+
+    def tickets(self, p, now):
+        bonus = min(10, int(max(0.0, now - p.ready_since) // 200.0))
+        return p.weight + bonus
+
+
 class Stride(Policy):
     """Stride original: cobra un salto completo por turno."""
     name = "stride"
@@ -151,6 +177,8 @@ class StrideMejora(Stride):
 
 POLICIES = {
     "rr": RoundRobin,
+    "lottery": Lottery,
+    "lottery+mejora": LotteryMejora,
     "stride": Stride,
     "stride+mejora": StrideMejora,
 }
