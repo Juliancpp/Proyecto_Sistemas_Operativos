@@ -1,0 +1,22 @@
+qemu-system-riscv64 -machine virt -bios none -kernel kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+
+xv6 kernel is booting
+
+init: starting sh
+$ schedrun schedcheck
+schedrun schedstate
+schedrun schedlab mix.sc 0
+schedrun usertests -qSCHEDCHECK CHILD pid=5 weight=4
+SCHEDCHECK PASS default=1 bounds=reject update=4 inherit=4
+SCHEDSTATUS command=schedcheck exit_status=0
+$ SCHEDSTATE PASS sleep_resumed=1 exits=3
+SCHEDSTATUS command=schedstate exit_status=0
+$ SCHEDLAB config=lottery+mejora
+SCHEDLAB,lottery+mejora,mix,0,0,cpu,1,1.0,7094.6,72,74,1,0.6,0.6,906.9,,6838.0,30000
+SCHEDLAB,lottery+mejora,mix,0,1,cpu,2,2.0,8040.9,82,84,1,99.9,99.9,1203.0,,7753.0,30000
+SCHEDLAB,lottery+mejora,mix,0,2,cpu,4,4.0,14344.8,146,148,1,200.1,200.1,501.0,,13827.0,30000
+SCHEDLAB,lottery+mejora,mix,0,3,io,1,1.0,274.1,0,56,55,24705.9,1302.8,1302.8,,270.0,30000
+SCHEDLAB,lottery+mejora,mix,0,4,io,1,1.0,294.3,0,60,59,24296.4,1102.7,1102.7,,290.0,30000
+SCHEDLAB DONE
+SCHEDSTATUS command=schedlab exit_status=0
+$

@@ -1,0 +1,8 @@
+bc	1.07.1-3ubuntu4
+binutils-riscv64-unknown-elf	2.42-1ubuntu1+6
+build-essential	12.10ubuntu1
+gcc-riscv64-unknown-elf	13.2.0-11ubuntu1+12
+git	1:2.43.0-1ubuntu7.4
+make	4.3-4.1build2
+perl	5.38.2-3.2ubuntu0.7
+qemu-system-misc	1:8.2.2+ds-0ubuntu1.18

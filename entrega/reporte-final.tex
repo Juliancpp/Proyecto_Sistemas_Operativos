@@ -1,0 +1,677 @@
+% !TeX program = pdflatex
+% Informe autocontenido: no requiere imágenes externas ni BibTeX.
+\documentclass[10pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-nodecimaldot]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=19mm,top=20mm,bottom=20mm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,longtable,array,calc,graphicx,float}
+\usepackage{fancyvrb}
+\usepackage{tikz,pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage[unicode,hidelinks]{hyperref}
+\usepackage{xurl}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setcounter{secnumdepth}{3}
+\setlength{\emergencystretch}{3em}
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\providecommand{\pandocbounded}[1]{#1}
+\newcommand{\passthrough}[1]{#1}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small CMP4003 -- Sistemas Operativos}
+\fancyhead[R]{\small Díaz y Silva}
+\fancyfoot[C]{\thepage}
+\setlength{\headheight}{14pt}
+\begin{document}
+\begin{center}
+{\large Universidad San Francisco de Quito}\\[4pt]
+{\small CMP4003 -- Sistemas Operativos}\\[12pt]
+{\LARGE\bfseries Políticas de scheduling en xv6}\\[5pt]
+{\large Lottery, Stride y sus mejoras}\\[10pt]
+{\normalsize Julián Díaz \quad $\cdot$ \quad Juan José Silva}\\[4pt]
+{\small Noviembre de 2026}
+\end{center}
+\noindent\rule{\linewidth}{0.6pt}
+\section{Identidad}\label{identidad}
+
+Julián Díaz (Lottery y aging) y Juan José Silva (Stride y cobro
+proporcional). Políticas elegidas: Lottery y Stride, con Round Robin
+como baseline intacto. Starter local:
+\nolinkurl{d50357ddf695df63b24c90a536d8263f02b7513e}; base MIT:
+\nolinkurl{1982fd12595f52a0e5ef8db466257a01fb1fbfef}. Versión integrada
+reportada en GitHub: \texttt{dad906a} (feat/lottery). El patch incluido
+se reconstruyó a partir del respaldo de Stride, el diff de Lottery y los
+escenarios, y se verificó su aplicación sobre el árbol limpio del
+starter. El SHA-256 del patch coincide exactamente con el del diff entre
+el starter y \texttt{dad906a}, comprobado en el equipo original. El
+identificador completo se incluye en la sección de trazabilidad.
+
+\section{La ruta y el invariante}\label{la-ruta-y-el-invariante}
+
+\begin{verbatim}
+fork/creación         wakeup/kill           yield (preemption)
+  USED                  SLEEPING                RUNNING
+    |                       |                       |
+    +-----------------------+-----------------------+
+                            | p->lock tomado
+                            v
+            sched_ready(p, reason): RUNNABLE
+            ready_since = reloj; policy_ready()
+                            |
+                     scheduler() por CPU
+                            |
+         inspección proc[]: un p->lock a la vez
+         snapshot Lottery / mínimo pass Stride
+         liberar cada p->lock antes de continuar
+                            |
+                tomar p->lock del candidato
+                validar estado y PID
+                Stride: validar también pass
+                     /                 \
+                inválido               válido
+               liberar y          RUNNING; sched_dispatch()
+               reintentar          policy_dispatch(); c->proc=p
+                                        |
+                             swtch con solo p->lock
+                                        |
+                            proceso corre / sleep / yield / exit
+                                        |
+                            policy_stop(used_us, motivo)
+\end{verbatim}
+
+\textbf{Invariante:} inmediatamente antes de poner el candidato en
+RUNNING, la CPU posee su \texttt{p-\textgreater{}lock}, el estado es
+RUNNABLE y el PID coincide con el observado; en Stride también coincide
+\texttt{stride\_pass}. No se mantiene ningún otro lock al llamar
+\texttt{swtch}. El lock del proceso se transfiere según el protocolo
+original de xv6; el proceso lo libera al reanudar y lo vuelve a tomar
+antes de regresar al scheduler. Ejemplo: CPU 0 y CPU 1 observan el PID
+17 en RUNNABLE. CPU 0 adquiere el lock y lo cambia a RUNNING; CPU 1
+espera el lock y, si encuentra RUNNING, descarta la selección. Si el
+proceso ya dejó la CPU y volvió a RUNNABLE, puede ser seleccionado
+nuevamente sin ejecución simultánea. Si el slot fue reutilizado con otro
+PID, también se descarta. Si el slot fue liberado y reutilizado, el PID
+evita confundir identidades. Si Stride cambió su pass, se reintenta. El
+snapshot puede quedar desactualizado (Lottery no revalida tickets ni
+generación de espera); no equivale a una elección global atómica ni
+garantiza reparto exacto multicore.
+
+Stride protege \texttt{nivel\_stride} con \texttt{nivel\_lock}: orden
+\texttt{p-\textgreater{}lock} → \texttt{nivel\_lock}; nunca al revés, ni
+dos locks de proceso simultáneos. Se libera \texttt{nivel\_lock} antes
+de \texttt{swtch}. Lottery no añade un lock global: usa estado
+pseudoaleatorio por CPU, con interrupciones deshabilitadas en el loop de
+selección. Se mantienen \texttt{sched\_ready} y \texttt{sched\_dispatch}
+para todas las políticas y el comportamiento RR del starter. Los hooks
+de contabilidad y la API de pesos no se sustituyen; la selección se
+modifica bajo las ramas de compilación correspondientes.
+
+\section{Las políticas y las
+mejoras}\label{las-poluxedticas-y-las-mejoras}
+
+\textbf{Lottery.} Cada proceso RUNNABLE participa con \texttt{weight}
+tickets (1--10). La selección toma un snapshot de punteros, PID y
+tickets bajo locks individuales, suma los tickets y elige un entero
+uniforme en el intervalo {[}0,total). El recorrido acumulativo
+selecciona al ganador; se revalida antes del despacho. PRNG xorshift64*
+por CPU con rechazo para evitar sesgo del módulo; inicialización
+determinista. Complejidad O(NPROC) por intento (recorrido y sorteo
+acumulativo) y O(NPROC) de espacio temporal, más una palabra de estado
+por CPU. El rechazo del PRNG tiene costo esperado constante. Bajo
+contención puede haber varios intentos. Procesos nuevos participan con
+peso inicial o heredado; los dormidos no participan; al despertar
+vuelven con su peso. \texttt{setweight} cambia el peso utilizado en la
+siguiente selección, sin tickets persistentes. La preemption sigue el
+tick del starter.
+
+\textbf{Lottery + mejora.} Objetivo \texttt{starve\_ms}. Solo con
+IMPROVED=1: tickets efectivos = peso + min(10,
+floor(espera\_RUNNABLE\_ms / 200)). El reloj se mide en microsegundos,
+por tanto el divisor del kernel es 200000. El bonus se reinicia cuando
+el proceso vuelve a RUNNABLE por \texttt{sched\_ready}; no se acumula
+durante sleep y no altera el peso real. Se esperaba disminuir la espera
+máxima de procesos de peso bajo, a cambio de posible aumento de
+share\_err/overuse o turnaround. Un proceso con peso 1 y 600 ms de
+espera tiene 4 tickets; a partir de 2000 ms tiene como máximo 11. El
+bonus no cambia \texttt{weight} ni \texttt{avg\_weight}. No impone un
+límite determinista a la espera.
+
+\textbf{Stride.} Estado por proceso: \texttt{stride\_pass}, y
+\texttt{stride\_resto} para la mejora. El salto entero es
+1000000/weight. Se elige el menor pass de RUNNABLE (empates por orden de
+tabla en kernel, índice en simulador) y al dejar la CPU se suma un salto
+completo. \texttt{nivel\_stride} conserva un nivel no decreciente en el
+kernel; NEW inicializa pass al nivel, WAKE eleva pass al menos al nivel;
+dormir no da crédito ilimitado. PREEMPT conserva pass, y cambiar peso
+conserva pass, usando el nuevo salto en el cobro siguiente. O(NPROC) por
+intento, O(1) de espacio auxiliar, más el estado por proceso.
+
+\textbf{Stride + mejora.} Objetivo \texttt{resp\_ms}. Con IMPROVED=1 se
+cobra el salto proporcional al uso real:
+\texttt{numerador\ =\ salto\ *\ used\_us\ +\ stride\_resto}; se añade
+\texttt{numerador\ /\ 100000} a pass y se conserva el módulo 100000 como
+resto. En Python se usa \texttt{salto\ *\ used\_ms\ /\ TICK\_MS}. Por
+ejemplo, para peso 1, un burst de 5 ms cuesta 50 000 unidades de pass en
+vez de 1 000 000 (si el turno medido es exactamente 5 ms). Los bursts
+cortos no pagan un turno completo; se espera reducir latencia de I/O a
+costa de aumentar despachos/s y posiblemente espera de CPU-bound o
+turnaround. El simulador asigna el nivel al pass elegido, mientras que
+el kernel mantiene un máximo no decreciente; la aritmética del simulador
+también es flotante. Estas diferencias limitan la equivalencia exacta.
+
+\clearpage
+\section{Los escenarios propios}\label{los-escenarios-propios}
+
+Los dos escenarios comunes del starter se conservaron sin cambios:
+\texttt{mix.sc} (tres CPU-bound con pesos 1, 2 y 4 y dos I/O) y
+\texttt{jobs.sc} (dos CPU-bound de peso 1 y cuatro trabajos cortos con
+llegadas diferidas). Los cuatro escenarios duran 300 ticks, equivalentes
+a una ventana nominal de 30 s; ninguno supera diez procesos ni catorce
+caracteres en el nombre.
+
+\begin{samepage}
+\subsection{aging.sc}\label{aging.sc}
+
+\begin{verbatim}
+duration 300
+cpu w=10
+cpu w=10
+cpu w=8
+cpu w=4
+cpu w=1
+\end{verbatim}
+\end{samepage}
+
+Cinco procesos CPU-bound con pesos desiguales durante 300 ticks.
+Esperábamos que el proceso de peso 1 tuviera mayor riesgo de espera
+prolongada con Lottery y que aging disminuyera la espera máxima. En
+runs.csv, aging reduce starve\_ms de 15033.9 ± 2.0 a 2364.7 ± 313.2 ms
+(84.3\%), a costa de share\_err 1.9 → 3.5 pp y overuse 1.7 → 6.0 pp.~En
+sim.csv el cambio es 9320.0 ± 6025.5 a 2280.0 ± 109.5 ms. RR espera
+menos pero reparte peor; Stride reparte con mayor precisión.
+
+\begin{samepage}
+\subsection{stress.sc}\label{stress.sc}
+
+\begin{verbatim}
+duration 300
+cpu w=10
+cpu w=1
+io w=1 burst=5 sleep=1
+io w=4 burst=10 sleep=2
+job w=2 work=600 at=50
+job w=1 work=400 at=140
+setw at=100 proc=0 w=2
+setw at=200 proc=1 w=10
+\end{verbatim}
+\end{samepage}
+
+Mezcla CPU-bound, I/O de bursts distintos, trabajos de llegada diferida
+y dos cambios de peso. Busca separar políticas y tensionar ambas mejoras
+bajo carga dinámica. Esperábamos que aging protegiera procesos que
+esperan y que el cobro proporcional favoreciera I/O, potencialmente
+perjudicando trabajos cortos. En runs.csv, aging baja starve\_ms de
+3417.5 a 1504.3 ms; Stride mejorado baja resp\_ms de 186.3 a 3.0 ms,
+pero aumenta turn\_ms de 2475.2 a 2747.4 ms. No hay una sola política
+óptima para todos los objetivos.
+
+\section{Las pruebas}\label{las-pruebas}
+
+Las pruebas se ejecutaron en el equipo Fedora dentro del contenedor
+Ubuntu 24.04 AMD64 reconstruido localmente (no la imagen oficial del
+curso). GCC RISC-V 13.2.0, binutils 2.42, QEMU 8.2.2, make 4.3;
+versiones completas en \texttt{environment.txt}. En particular, GCC corresponde a \texttt{13.2.0-11ubuntu1+12}, binutils a \texttt{2.42-1ubuntu1+6}, QEMU a \texttt{1:8.2.2+ds-0ubuntu1.18} y Make a \texttt{4.3-4.1build2}. Se reportan las salidas
+capturadas en las sesiones reales, no salidas simuladas.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\columnwidth - 6\tabcolsep) * \real{0.2500}}@{}}
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Configuración
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+1 CPU: usertests, schedcheck, schedstate, schedlab mix
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+2 CPUs: usertests, schedstate, schedlab mix
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Evidencia en pruebas/
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+rr & 4/4 & no requerida & rr-1cpu.txt \\
+lottery & 4/4 & no requerida & lottery-1cpu.txt \\
+lottery+mejora & 4/4 & 3/3 & lottery-mejora-1cpu-a.txt,
+lottery-mejora-1cpu-b.txt, lottery-mejora-2cpu.txt \\
+stride & 4/4 & no requerida & stride-1cpu.txt \\
+stride+mejora & 4/4 & 3/3 & stride-mejora-1cpu.txt,
+stride-mejora-2cpu.txt \\
+\end{longtable}
+
+26/26 comprobaciones aprobadas. Las pruebas de dos CPUs arrancaron con
+-smp 2 y hart 1 starting; todos los procesos del mix tuvieron despachos
+positivos. No se observó kernel panic. Algunos usertrap son accesos
+inválidos intencionales de usertests. En Lottery hubo comandos make
+escritos por error dentro de xv6 antes de arrancar dos CPUs; en Stride
+mejorado hubo un intento con argumentos incorrectos a usertests
+(exit\_status=1), seguido de ejecución correcta con ALL TESTS PASSED. Se
+conservan estos mensajes en la evidencia. Las pruebas multicore
+comprueban progreso y seguridad observados, no constituyen una prueba
+formal ni medición de equidad.
+
+En las pruebas de una CPU, cada configuración obtuvo
+\texttt{ALL\ TESTS\ PASSED},
+\texttt{SCHEDCHECK\ PASS\ default=1\ bounds=reject\ update=4\ inherit=4},
+\texttt{SCHEDSTATE\ PASS\ sleep\_resumed=1\ exits=3} y
+\texttt{SCHEDLAB\ DONE} con cinco filas de procesos para mix. Los cuatro
+comandos finalizaron con \texttt{SCHEDSTATUS\ ...\ exit\_status=0} en
+sus ejecuciones correctas. En dos CPUs, los despachos de los cinco
+procesos (índices 0 a 4) fueron 102, 202, 301, 288 y 288 para Stride
+mejorado y 140, 202, 263, 125 y 115 para Lottery mejorado. Todos los valores son positivos y provienen del campo \texttt{dispatches} de las cinco filas \texttt{SCHEDLAB} en los archivos de prueba de dos CPUs. Las dos corridas multicore quedan fuera de
+la matriz experimental de una CPU.
+
+\section{Los resultados}\label{los-resultados}
+
+Cinco configuraciones × cuatro escenarios × cinco repeticiones, una CPU:
+100 corridas por entorno, 550 filas por CSV. \texttt{runs.csv} de
+entrega es una copia de \texttt{runs-final.csv}, extraído del último
+bloque completo del CSV acumulado original, seleccionado por orden
+temporal de anexado y no por desempeño. El CSV original tenía tres
+bloques de 550 filas con las mismas claves; se separaron y validaron. No
+se combinan bloques. La terminal del equipo mostró que la última matriz
+completó las 100 corridas; la integridad estructural de las tres
+matrices se verificó antes de seleccionar la última. No se dispone de un
+identificador de build dentro de cada fila para certificar su
+procedencia de forma independiente. \texttt{sim.csv} se reprodujo byte
+por byte con el simulador y escenarios reconstruidos. Las tablas
+siguientes se calcularon con \texttt{tools/summarize.py} del starter:
+media ± desviación estándar muestral de cinco corridas.
+\texttt{share\_err} y \texttt{overuse} en pp; tiempos en ms;
+\texttt{switch\_s} en despachos/s (proxy, no costo de cambio medido). El
+reparto se calcula con cpu\_ms, no con despachos. --- indica métrica no
+aplicable. Todas las métricas se minimizan.
+
+\subsection{Definición y trazabilidad de las
+métricas}\label{definiciuxf3n-y-trazabilidad-de-las-muxe9tricas}
+
+Para una corrida, sea \(C\) el conjunto CPU-bound, \(B\) el conjunto
+CPU-bound e I/O, \(c_i\) el campo \texttt{cpu\_ms} y \(w_i\) el campo
+\texttt{avg\_weight}. El script del curso calcula:
+
+\[\mathrm{share\_err}=\frac{100}{|C|}\sum_{i\in C}\left|\frac{c_i}{\sum_{j\in C}c_j}-\frac{w_i}{\sum_{j\in C}w_j}\right|\]
+\[\mathrm{overuse}=100\max_{i\in B}\left(\frac{c_i}{\sum_{j\in B}c_j}-\frac{w_i}{\sum_{j\in B}w_j}\right).\]
+
+\texttt{resp\_ms} suma las esperas de despertar
+(\texttt{wake\_wait\_ms}) de los I/O y divide por el total de
+\texttt{wake\_count}; \texttt{resp\_max} toma el máximo
+\texttt{wake\_wait\_max\_ms} de I/O. \texttt{turn\_ms} promedia
+\texttt{turnaround\_ms} de los trabajos terminados con dato disponible.
+\texttt{starve\_ms} toma el máximo \texttt{ready\_wait\_max\_ms} entre
+todos los procesos. \texttt{switch\_s} divide la suma de
+\texttt{dispatches} por \texttt{window\_ms/1000}. Una métrica sin
+observaciones se marca con un guion, no con cero. Se agrupa por
+configuración, escenario y número de corrida; luego se calcula la media
+y la desviación estándar muestral de las cinco corridas, no de las 550
+filas como si fueran independientes. Los porcentajes de reducción son
+\(100(\bar{x}_{base}-\bar{x}_{mejora})/\bar{x}_{base}\), aproximados a
+partir de las medias reportadas. No se aplicó una prueba de
+significancia ni se usaron datos de ejemplo del docente.
+
+\subsection{xv6 (runs.csv)}\label{xv6-runs.csv}
+
+\subsubsection{mix.sc}\label{mix.sc}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $15.1\pm 0.0$ & $18.9\pm 0.0$ & $204.0\pm 0.0$ & $305.4\pm 0.1$ & -- & $305.4\pm 0.1$ & $16.9\pm 0.0$ \\
+lottery & $1.0\pm 0.2$ & $12.5\pm 0.6$ & $645.3\pm 0.1$ & $4007.6\pm 0.3$ & -- & $4508.5\pm 0.4$ & $13.0\pm 0.0$ \\
+lottery+mejora & $7.0\pm 0.3$ & $11.4\pm 0.2$ & $434.3\pm 20.6$ & $1242.8\pm 54.8$ & -- & $1245.7\pm 52.1$ & $14.0\pm 0.2$ \\
+stride & $0.5\pm 0.0$ & $11.1\pm 0.0$ & $588.0\pm 0.1$ & $607.2\pm 0.2$ & -- & $607.2\pm 0.2$ & $13.2\pm 0.0$ \\
+stride+mejora & $0.1\pm 0.0$ & $6.8\pm 0.0$ & $3.6\pm 0.0$ & $305.4\pm 0.2$ & -- & $811.9\pm 0.2$ & $30.1\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsubsection{jobs.sc}\label{jobs.sc}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $0.4\pm 0.0$ & $0.4\pm 0.0$ & -- & -- & $1151.5\pm 0.1$ & $200.6\pm 0.3$ & $10.5\pm 0.0$ \\
+lottery & $3.8\pm 0.5$ & $3.8\pm 0.5$ & -- & -- & $755.9\pm 11.2$ & $1002.5\pm 0.4$ & $10.5\pm 0.0$ \\
+lottery+mejora & $5.1\pm 0.5$ & $5.1\pm 0.5$ & -- & -- & $1247.1\pm 11.1$ & $621.4\pm 44.7$ & $10.5\pm 0.0$ \\
+stride & $0.4\pm 0.0$ & $0.4\pm 0.0$ & -- & -- & $851.1\pm 0.0$ & $300.8\pm 0.2$ & $10.5\pm 0.0$ \\
+stride+mejora & $0.0\pm 0.0$ & $0.0\pm 0.0$ & -- & -- & $810.9\pm 13.7$ & $401.0\pm 0.3$ & $10.5\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsubsection{aging.sc}\label{aging.sc-1}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $9.9\pm 0.0$ & $17.0\pm 0.0$ & -- & -- & -- & $401.3\pm 0.2$ & $10.3\pm 0.0$ \\
+lottery & $1.9\pm 0.0$ & $1.7\pm 0.0$ & -- & -- & -- & $15033.9\pm 2.0$ & $10.3\pm 0.0$ \\
+lottery+mejora & $3.5\pm 0.6$ & $6.0\pm 0.1$ & -- & -- & -- & $2364.7\pm 313.2$ & $10.3\pm 0.0$ \\
+stride & $0.1\pm 0.0$ & $0.1\pm 0.0$ & -- & -- & -- & $3208.0\pm 0.6$ & $10.3\pm 0.0$ \\
+stride+mejora & $0.2\pm 0.0$ & $0.3\pm 0.0$ & -- & -- & -- & $3266.7\pm 89.3$ & $10.3\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsubsection{stress.sc}\label{stress.sc-1}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $7.2\pm 0.0$ & $20.3\pm 0.0$ & $61.0\pm 0.0$ & $205.1\pm 0.2$ & $1685.4\pm 0.2$ & $215.6\pm 0.2$ & $20.1\pm 0.0$ \\
+lottery & $7.7\pm 0.3$ & $25.7\pm 0.3$ & $333.7\pm 3.4$ & $3417.5\pm 0.4$ & $2746.1\pm 168.7$ & $3417.5\pm 0.4$ & $14.4\pm 0.0$ \\
+lottery+mejora & $2.0\pm 1.4$ & $20.1\pm 1.5$ & $305.7\pm 32.2$ & $1504.3\pm 173.5$ & $2404.7\pm 185.3$ & $1504.3\pm 173.5$ & $14.8\pm 0.3$ \\
+stride & $2.5\pm 0.0$ & $19.7\pm 0.0$ & $186.3\pm 0.0$ & $1203.0\pm 0.4$ & $2475.2\pm 0.8$ & $1203.0\pm 0.4$ & $16.1\pm 0.0$ \\
+stride+mejora & $3.4\pm 0.3$ & $17.5\pm 0.3$ & $3.0\pm 0.1$ & $205.1\pm 0.1$ & $2747.4\pm 33.9$ & $1217.5\pm 0.0$ & $25.4\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsection{Simulador (sim.csv)}\label{simulador-sim.csv}
+
+\subsubsection{mix.sc}\label{mix.sc-1}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $15.1\pm 0.0$ & $18.9\pm 0.0$ & $202.5\pm 0.0$ & $205.1\pm 0.0$ & -- & $305.1\pm 0.0$ & $16.6\pm 0.0$ \\
+lottery & $1.9\pm 0.8$ & $12.4\pm 2.9$ & $736.7\pm 78.7$ & $3640.0\pm 1009.0$ & -- & $3680.0\pm 960.2$ & $12.4\pm 0.2$ \\
+lottery+mejora & $5.9\pm 0.8$ & $11.3\pm 1.1$ & $430.2\pm 27.7$ & $1480.0\pm 238.7$ & -- & $1501.0\pm 211.0$ & $13.7\pm 0.2$ \\
+stride & $0.5\pm 0.0$ & $11.1\pm 0.0$ & $602.5\pm 0.0$ & $605.1\pm 0.0$ & -- & $605.1\pm 0.0$ & $12.9\pm 0.0$ \\
+stride+mejora & $0.1\pm 0.0$ & $6.9\pm 0.0$ & $2.5\pm 0.0$ & $5.1\pm 0.0$ & -- & $810.1\pm 0.0$ & $29.8\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsubsection{jobs.sc}\label{jobs.sc-1}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $0.0\pm 0.0$ & $0.0\pm 0.0$ & -- & -- & $1375.2\pm 0.0$ & $200.0\pm 0.0$ & $10.1\pm 0.0$ \\
+lottery & $1.2\pm 1.2$ & $1.2\pm 1.2$ & -- & -- & $1280.2\pm 313.9$ & $1040.0\pm 151.7$ & $10.1\pm 0.0$ \\
+lottery+mejora & $1.2\pm 1.0$ & $1.2\pm 1.0$ & -- & -- & $1330.2\pm 77.9$ & $680.0\pm 83.7$ & $10.1\pm 0.0$ \\
+stride & $0.0\pm 0.0$ & $0.0\pm 0.0$ & -- & -- & $1075.2\pm 0.0$ & $300.0\pm 0.0$ & $10.1\pm 0.0$ \\
+stride+mejora & $0.0\pm 0.0$ & $0.0\pm 0.0$ & -- & -- & $1050.2\pm 0.0$ & $300.0\pm 0.0$ & $10.1\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsubsection{aging.sc}\label{aging.sc-2}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $9.9\pm 0.0$ & $17.0\pm 0.0$ & -- & -- & -- & $400.0\pm 0.0$ & $10.0\pm 0.0$ \\
+lottery & $1.7\pm 0.7$ & $3.4\pm 1.6$ & -- & -- & -- & $9320.0\pm 6025.5$ & $10.0\pm 0.0$ \\
+lottery+mejora & $3.5\pm 0.8$ & $6.0\pm 0.7$ & -- & -- & -- & $2280.0\pm 109.5$ & $10.0\pm 0.0$ \\
+stride & $0.1\pm 0.0$ & $0.1\pm 0.0$ & -- & -- & -- & $3200.0\pm 0.0$ & $10.0\pm 0.0$ \\
+stride+mejora & $0.1\pm 0.0$ & $0.1\pm 0.0$ & -- & -- & -- & $3200.0\pm 0.0$ & $10.0\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsubsection{stress.sc}\label{stress.sc-2}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Configuración} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+rr & $7.5\pm 0.0$ & $20.4\pm 0.0$ & $60.2\pm 0.0$ & $200.0\pm 0.0$ & $1748.4\pm 0.0$ & $215.1\pm 0.0$ & $19.7\pm 0.0$ \\
+lottery & $2.8\pm 1.9$ & $20.6\pm 1.8$ & $352.8\pm 35.0$ & $2786.0\pm 651.4$ & $3130.9\pm 501.4$ & $3184.0\pm 633.4$ & $13.9\pm 0.3$ \\
+lottery+mejora & $1.1\pm 0.8$ & $18.6\pm 1.0$ & $283.0\pm 29.7$ & $1462.0\pm 267.8$ & $2380.9\pm 502.1$ & $1642.0\pm 243.6$ & $14.6\pm 0.3$ \\
+stride & $3.2\pm 0.0$ & $20.1\pm 0.0$ & $187.2\pm 0.0$ & $1200.0\pm 0.0$ & $2775.4\pm 0.0$ & $1200.0\pm 0.0$ & $15.7\pm 0.0$ \\
+stride+mejora & $3.4\pm 0.0$ & $17.2\pm 0.0$ & $2.1\pm 0.0$ & $10.1\pm 0.0$ & $2765.8\pm 0.0$ & $1215.1\pm 0.0$ & $25.0\pm 0.0$ \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsection{Menor media por métrica y
+variación}\label{menor-media-por-muxe9trica-y-variaciuxf3n}
+
+La siguiente síntesis utiliza las medias sin redondear. Se indica la
+configuración de menor media y, separadas por una barra, las
+alternativas cuya distancia respecto de ese mínimo no supera la mayor
+desviación estándar de ambas configuraciones. Es una regla descriptiva
+conservadora coherente con la rúbrica, no una prueba estadística. RR =
+Round Robin, L = Lottery, L+ = Lottery con aging, S = Stride, S+ =
+Stride con cobro proporcional.
+
+\textbf{xv6.}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Escenario} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+mix & S+ & S+ & S+ & RR / S+ & -- & RR & L \\
+jobs & S+ & S+ & -- & -- & L & RR & L / RR / S / S+ / L+ \\
+aging & S & S & -- & -- & -- & RR & L / L+ / RR / S / S+ \\
+stress & L+ / S / S+ & S+ & S+ & RR / S+ & RR & RR & L \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\textbf{Simulador.}
+
+\begin{center}
+\setlength{\tabcolsep}{3.6pt}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Escenario} & \textbf{share\_err} & \textbf{overuse} & \textbf{resp\_ms} & \textbf{resp\_max} & \textbf{turn\_ms} & \textbf{starve\_ms} & \textbf{switch\_s} \\
+\midrule
+mix & S+ & S+ & S+ & S+ & -- & RR & L \\
+jobs & S+ / L & S+ / L & -- & -- & S+ / L & RR & L / L+ / RR / S / S+ \\
+aging & S / S+ & S / S+ & -- & -- & -- & RR & L / L+ / RR / S / S+ \\
+stress & L+ / L & S+ & S+ & S+ & RR & RR & L \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+\subsection{Efecto y costo de Lottery +
+aging}\label{efecto-y-costo-de-lottery-aging}
+
+En xv6 starve\_ms disminuye en mix (4508.5 → 1245.7 ms, 72.4\%), jobs
+(1002.5 → 621.4 ms, 38.0\%), aging (15033.9 → 2364.7 ms, 84.3\%) y
+stress (3417.5 → 1504.3 ms, 56.0\%). Las diferencias exceden las
+desviaciones observadas de ambas versiones. El costo en mix es
+share\_err +6.0 pp (1.0 → 7.0), en aging overuse +4.3 pp (1.7 → 6.0) y
+en jobs turn\_ms +491.2 ms (755.9 → 1247.1). En stress la mejora también
+reduce share\_err 7.7 → 2.0; no todos los efectos son negativos. En el
+simulador el objetivo también mejora en los cuatro escenarios, aunque
+Lottery base presenta gran dispersión en aging.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar,bar width=15pt,width=.90\linewidth,height=5.8cm,ymin=0, ylabel={ms},symbolic x coords={mix,jobs,aging,stress},xtick=data, enlarge x limits=0.25,legend style={at={(0.5,-0.17)},anchor=north,legend columns=2,draw=none},ymajorgrids,grid style={gray!20},scaled y ticks=false,tick label style={font=\small},/pgf/number format/1000 sep={\,}]
+\addplot[fill=blue!60!black,draw=blue!60!black,error bars/.cd,y dir=both,y explicit] coordinates {(mix,4508.5) +- (0,0.4) (jobs,1002.5) +- (0,0.4) (aging,15033.9) +- (0,2) (stress,3417.5) +- (0,0.4)};
+\addplot[fill=teal!55,draw=teal!70!black,error bars/.cd,y dir=both,y explicit] coordinates {(mix,1245.7) +- (0,52.1) (jobs,621.4) +- (0,44.7) (aging,2364.7) +- (0,313.2) (stress,1504.3) +- (0,173.5)};
+\legend{Lottery,Lottery + aging}
+\end{axis}
+\end{tikzpicture}
+\caption{Espera máxima en RUNNABLE (xv6). Fuente: \texttt{runs.csv}, media y desviación estándar de cinco corridas.}
+\end{figure}
+
+\subsection{Efecto y costo de Stride + cobro
+proporcional}\label{efecto-y-costo-de-stride-cobro-proporcional}
+
+En xv6 resp\_ms en mix cae 588.0 → 3.6 ms (99.4\%) y en stress 186.3 →
+3.0 ms (98.4\%). No aplica a jobs ni aging porque carecen de I/O. En mix
+switch\_s sube 13.2 → 30.1 (aprox. 128\% más) y starve\_ms 607.2 → 811.9
+ms (+204.7). En stress turn\_ms sube 2475.2 → 2747.4 (+272.2 ms), y
+switch\_s 16.1 → 25.4. El simulador confirma la dirección de la mejora
+en resp\_ms (602.5 → 2.5 y 187.2 → 2.1). No es una mejora universal de
+todos los tiempos.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar,bar width=15pt,width=.90\linewidth,height=5.8cm,ymin=0, ylabel={ms},symbolic x coords={mix,stress},xtick=data, enlarge x limits=0.25,legend style={at={(0.5,-0.17)},anchor=north,legend columns=2,draw=none},ymajorgrids,grid style={gray!20},scaled y ticks=false,tick label style={font=\small},/pgf/number format/1000 sep={\,}]
+\addplot[fill=blue!60!black,draw=blue!60!black,error bars/.cd,y dir=both,y explicit] coordinates {(mix,588) +- (0,0.1) (stress,186.3) +- (0,0)};
+\addplot[fill=teal!55,draw=teal!70!black,error bars/.cd,y dir=both,y explicit] coordinates {(mix,3.6) +- (0,0) (stress,3) +- (0,0.1)};
+\legend{Stride,Stride + mejora}
+\end{axis}
+\end{tikzpicture}
+\caption{Respuesta media de I/O (xv6). Fuente: \texttt{runs.csv}, media y desviación estándar de cinco corridas.}
+\end{figure}
+
+\subsection{Comparación de políticas y
+baseline}\label{comparaciuxf3n-de-poluxedticas-y-baseline}
+
+En xv6 mix, RR tiene share\_err 15.1 pp; Lottery 1.0 y Stride 0.5.
+Stride mejorado alcanza 0.1 frente a 7.0 de Lottery mejorado. RR ofrece
+espera máxima 305.4 ms, mejor que ambas mejoras, pero su respuesta media
+I/O (204.0 ms) es peor que Stride mejorado (3.6). En aging, RR tiene
+menor starve\_ms (401.3) y peor share\_err (9.9) que Stride (3208.0;
+0.1) y Lottery mejorado (2364.7; 3.5). En jobs, Lottery base tiene el
+menor turnaround medio observado (755.9), frente a Stride (851.1) y RR
+(1151.5); aging lo empeora. En stress, RR logra menor turnaround
+(1685.4) y starve\_ms (215.6) pero Stride mejorado lidera respuesta
+media I/O (3.0) y Lottery mejorado tiene menor share\_err (2.0) que
+Stride base (2.5); esta última diferencia de 0.5 pp es menor que la DE
+1.4 de Lottery mejorado, por lo que no permite declarar ganador. En
+aging, Stride mejorado y base tienen espera máxima 3266.7 y 3208.0,
+diferencia 58.7 menor que la DE 89.3 de la mejora. En sim.csv, jobs, el
+share\_err Lottery 1.2 frente a 1.2 con aging tampoco permite
+distinguirlos. La DE redondeada a 0.0 no implica ausencia absoluta de
+variabilidad.
+
+\subsection{Simulador frente a xv6}\label{simulador-frente-a-xv6}
+
+En mix, Stride mejorado predice resp\_ms 2.5 ms y xv6 mide 3.6 ms, pero
+resp\_max es 5.1 frente a 305.4 ms; la media no representa la cola de
+espera. El simulador omite locks, costo real de despacho y trabajo
+interno del kernel; las diferencias de inicialización, timing, nivel de
+Stride y redondeo son explicaciones plausibles, no causalidad
+demostrada. En aging Lottery base, sim 9320.0 ± 6025.5 frente a xv6
+15033.9 ± 2.0: la semilla Python cambia por corrida, pero en kernel el
+PRNG arranca con semilla fija por CPU, limitando independencia de las
+repeticiones. En stress, Lottery base share\_err 2.8 ± 1.9 frente a 7.7
+± 0.3; las transiciones y pesos efectivos varían con el tiempo, y las
+secuencias de sorteos no coinciden. No atribuimos estas diferencias a
+una sola causa sin experimentos adicionales.
+
+\subsection{Reproducción del análisis y
+trazabilidad}\label{reproducciuxf3n-del-anuxe1lisis-y-trazabilidad}
+
+Desde el directorio de trabajo, con los CSV de entrega copiados a la
+ruta indicada:
+
+\begin{verbatim}
+python3 tools/summarize.py runs.csv
+python3 tools/summarize.py sim.csv
+\end{verbatim}
+
+La matriz de xv6 se obtuvo con:
+
+\begin{verbatim}
+bash tools/run_lab.sh \
+  -c "rr lottery lottery+mejora stride stride+mejora" \
+  -s "mix.sc jobs.sc aging.sc stress.sc" -r 5 -p 1 \
+  -o ../outputs-julian/runs.csv
+\end{verbatim}
+
+El simulador se ejecutó con \texttt{-\/-policy}, \texttt{-\/-runs\ 5} y
+\texttt{-\/-no-header} a partir de la segunda combinación. Las tablas
+pueden regenerarse directamente a partir de los CSV, con el script
+original sin modificaciones. Los resultados de las pruebas visibles
+están en \texttt{pruebas/} y las versiones exactas en
+\texttt{environment.txt}.
+
+\textbf{SHA-256 de los archivos entregados} (verificables con
+\texttt{sha256sum}):
+
+\begin{quote}\small
+\texttt{project.patch}\\
+\nolinkurl{f1725eae8c70355aa186c976543520e4b7e8e3374e72d26afcb8f969e0ed590c}\\[4pt]
+\texttt{runs.csv}\\
+\nolinkurl{1841a99d91b0881a13f1fbd9a2e4c9c29cade7081b52ec81efb29c758ff6cd3e}\\[4pt]
+\texttt{sim.csv}\\
+\nolinkurl{e87e91441f08ee43e51c1d26f4a9202e5914b631c7c6eb8e284789798925394d}
+\end{quote}
+
+\section{Conclusión}\label{conclusiuxf3n}
+
+Para un sistema interactivo con bursts cortos elegiríamos Stride
+mejorado por su respuesta media observada, aceptando más despachos y
+potencial demora de trabajos. Para un scheduler ponderado donde importa
+reducir la espera de procesos poco favorecidos, elegiríamos Lottery con
+aging, aceptando desvíos del reparto proporcional. Para reparto estricto
+de CPU-bound, Stride base presenta bajo share\_err; para espera corta
+sin pesos, RR sigue siendo competitivo. Los datos no permiten afirmar
+ausencia de starvation, superioridad universal, ni reparto exacto con
+dos CPUs. Riesgos restantes: snapshots desactualizados, posible
+reintento repetido bajo contención, semilla fija de Lottery y
+divergencias del nivel de Stride entre simulador y kernel. La evidencia
+está acotada a cuatro escenarios, cinco repeticiones y el entorno local;
+no se midió costo real de despacho. El patch reconstruido ya fue
+cotejado con el commit integrado mediante SHA-256. Queda pendiente la
+confirmación de aceptación del entorno AMD64 reconstruido por el
+docente.
+
+\medskip
+\textbf{Materiales de referencia.} Enunciado y plantilla del proyecto de CMP4003 (\texttt{CMP4003-Proyecto.pdf}, noviembre de 2026); starter, escenarios comunes y herramientas de medición distribuidos en \texttt{CMP4003-Proyecto-xv6.zip}; código xv6-riscv de MIT PDOS en el commit indicado en la sección 1; código y resultados propios incluidos en el paquete de entrega.
+\end{document}

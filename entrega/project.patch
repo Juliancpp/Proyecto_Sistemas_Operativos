@@ -1,0 +1,472 @@
+diff --git a/aging.sc b/aging.sc
+new file mode 100644
+index 0000000..a0a912c
+--- /dev/null
++++ b/aging.sc
+@@ -0,0 +1,6 @@
++duration 300
++cpu w=10
++cpu w=10
++cpu w=8
++cpu w=4
++cpu w=1
+diff --git a/kernel/policy.c b/kernel/policy.c
+index 7425603..3d55ecf 100644
+--- a/kernel/policy.c
++++ b/kernel/policy.c
+@@ -1,8 +1,4 @@
+-// Scheduler policy hooks for the CMP4003 Proyecto.
+-//
+-// The starter versions keep xv6's behaviour: every policy acts like rr.
+-// Write your policies here and in the selection loop of scheduler()
+-// (kernel/proc.c). Use #if SCHED_POLICY == ... and SCHED_IMPROVED.
++// Hooks de las politicas del proyecto CMP4003.
+ 
+ #include "types.h"
+ #include "param.h"
+@@ -13,41 +9,144 @@
+ #include "defs.h"
+ #include "policy.h"
+ 
+-// Called once from procinit, before any process exists.
++#if SCHED_POLICY == SCHED_STRIDE
++#define STRIDE_CONSTANTE 1000000ULL
++
++// Orden de locks: p->lock -> nivel_lock.
++// Nunca se toma un p->lock mientras se sostiene nivel_lock.
++// nivel_lock siempre se libera antes de swtch.
++static struct spinlock nivel_lock;
++static uint64 nivel_stride;
++#endif
++
++#if SCHED_POLICY == SCHED_LOTTERY
++// xorshift64* tiene un estado por CPU; scheduler() lo usa con interrupciones
++// deshabilitadas, de modo que ninguna otra CPU puede tocar ese estado.
++static uint64
++lottery_random(void)
++{
++  struct cpu *c = mycpu();
++  uint64 x = c->lottery_rng;
++
++  if (x == 0) {
++    // Semilla no nula distinta por CPU; no se requiere aleatoriedad criptografica.
++    x = 0x9e3779b97f4a7c15ULL ^ ((uint64)(cpuid() + 1) * 0xbf58476d1ce4e5b9ULL);
++  }
++  x ^= x >> 12;
++  x ^= x << 25;
++  x ^= x >> 27;
++  c->lottery_rng = x;
++  return x * 0x2545f4914f6cdd1dULL;
++}
++
++// Uniforme en [0, bound), sin el sesgo de usar directamente modulo.
++uint64
++policy_lottery_below(uint64 bound)
++{
++  uint64 r;
++  uint64 threshold = (0ULL - bound) % bound;
++
++  do {
++    r = lottery_random();
++  } while (r < threshold);
++  return r % bound;
++}
++
++uint64
++policy_lottery_tickets(struct proc *p, uint64 now)
++{
++  uint64 tickets = p->weight;
++
++#if SCHED_IMPROVED
++  // ready_since y now estan en microsegundos. Un sleep no acumula porque
++  // sched_ready reinicia ready_since en cada nueva entrada a RUNNABLE.
++  uint64 wait = now >= p->ready_since ? now - p->ready_since : 0;
++  uint64 bonus = wait / 200000ULL;
++  if (bonus > 10)
++    bonus = 10;
++  tickets += bonus;
++#endif
++  return tickets;
++}
++#endif
++
+ void
+ policy_init(void)
+ {
++#if SCHED_POLICY == SCHED_STRIDE
++  initlock(&nivel_lock, "stride_nivel");
++  nivel_stride = 0;
++#endif
+ }
+ 
+-// p has just become RUNNABLE. p->lock is held.
++// El proceso ya es RUNNABLE y su lock esta tomado.
+ void
+ policy_ready(struct proc *p, int reason)
+ {
++#if SCHED_POLICY == SCHED_STRIDE
++  if (reason == READY_NEW || reason == READY_WAKE) {
++    acquire(&nivel_lock);
++
++    if (reason == READY_NEW) {
++      // Reinicia tambien el estado de una entrada reutilizada.
++      p->stride_pass = nivel_stride;
++      p->stride_resto = 0;
++    } else if (p->stride_pass < nivel_stride) {
++      // Dormir no acumula credito ilimitado.
++      p->stride_pass = nivel_stride;
++    }
++
++    release(&nivel_lock);
++  }
++#endif
+ }
+ 
+-// The scheduler has chosen p and set it RUNNING. p->lock is held.
++// El proceso ya es RUNNING y su lock esta tomado.
+ void
+ policy_dispatch(struct proc *p)
+ {
++#if SCHED_POLICY == SCHED_STRIDE
++  acquire(&nivel_lock);
++
++  // Mantener una referencia que no retrocede entre CPUs.
++  if (p->stride_pass > nivel_stride)
++    nivel_stride = p->stride_pass;
++
++  release(&nivel_lock);
++#endif
+ }
+ 
+-// p has just left the CPU after used_us microseconds in this turn.
+-// p->lock is held and p->state is already RUNNABLE, SLEEPING or ZOMBIE.
++// Cobra un turno completo o su duracion proporcional.
+ void
+ policy_stop(struct proc *p, uint64 used_us, int why)
+ {
++#if SCHED_POLICY == SCHED_STRIDE
++  uint64 salto = STRIDE_CONSTANTE / p->weight;
++
++#if SCHED_IMPROVED
++  // Un tick de referencia equivale a 100000 microsegundos.
++  // El resto conserva las fracciones entre turnos.
++  uint64 numerador = salto * used_us + p->stride_resto;
++
++  p->stride_pass += numerador / 100000ULL;
++  p->stride_resto = numerador % 100000ULL;
++#else
++  p->stride_pass += salto;
++#endif
++
++#endif
+ }
+ 
+-// Timer tick while p runs. No lock is held. Return 1 to make p yield
+-// the CPU now, 0 to let it keep running until the next tick.
++// Stride original entrega la CPU en cada tick.
+ int
+ policy_tick(struct proc *p)
+ {
+   return 1;
+ }
+ 
+-// setweight changed p->weight from old_weight. p->lock is held.
+ void
+ policy_weight(struct proc *p, int old_weight)
+ {
++  // Se conserva pass. El siguiente cobro usa p->weight,
++  // que ya contiene el nuevo peso.
+ }
+diff --git a/kernel/policy.h b/kernel/policy.h
+index 0ec894c..38740d4 100644
+--- a/kernel/policy.h
++++ b/kernel/policy.h
+@@ -39,5 +39,9 @@ void policy_stop(struct proc *p, uint64 used_us, int why);
+ int  policy_tick(struct proc *p);
+ void policy_weight(struct proc *p, int old_weight);
+ 
++// Solo se usa por el selector Lottery mientras p->lock esta tomado.
++uint64 policy_lottery_tickets(struct proc *p, uint64 now);
++uint64 policy_lottery_below(uint64 bound);
++
+ // Microseconds from the RISC-V time counter (10 MHz in QEMU).
+ #define SCHED_NOW_US() (r_time() / 10)
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 32e8c5c..7460b07 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -478,36 +478,132 @@ scheduler(void)
+   struct cpu *c = mycpu();
+ 
+   c->proc = 0;
++
+   for (;;) {
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting. Then turn them back off
+-    // to avoid a possible race between an interrupt
+-    // and wfi.
+     intr_on();
+     intr_off();
+ 
+     int found = 0;
++
++#if SCHED_POLICY == SCHED_LOTTERY
++    struct lottery_candidate {
++      struct proc *p;
++      int pid;
++      uint64 tickets;
++    } candidatos[NPROC];
++    int ncandidatos = 0;
++    uint64 total = 0;
++    uint64 now = SCHED_NOW_US();
++
++    // Snapshot: se toma un lock de proceso por vez y nunca se conservan dos.
++    // La revalidacion posterior impide despachar un slot reutilizado o tomado
++    // por otra CPU.
+     for (p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+       if (p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
++        uint64 tickets = policy_lottery_tickets(p, now);
++        candidatos[ncandidatos].p = p;
++        candidatos[ncandidatos].pid = p->pid;
++        candidatos[ncandidatos].tickets = tickets;
++        ncandidatos++;
++        total += tickets;
++      }
++      release(&p->lock);
++    }
++
++    if (ncandidatos != 0) {
++      uint64 boleto = policy_lottery_below(total);
++      struct lottery_candidate *ganador = 0;
++
++      for (int i = 0; i < ncandidatos; i++) {
++        if (boleto < candidatos[i].tickets) {
++          ganador = &candidatos[i];
++          break;
++        }
++        boleto -= candidatos[i].tickets;
++      }
++
++      p = ganador->p;
++      acquire(&p->lock);
++      if (p->state != RUNNABLE || p->pid != ganador->pid) {
++        release(&p->lock);
++        continue;
++      }
++
++      p->state = RUNNING;
++      sched_dispatch(p);
++      c->proc = p;
++      // Aqui solo queda tomado p->lock, que sched() conserva hasta volver.
++      swtch(&c->context, &p->context);
++
++      c->proc = 0;
++      found = 1;
++      release(&p->lock);
++    }
++#elif SCHED_POLICY == SCHED_STRIDE
++    struct proc *elegido = 0;
++    uint64 menor_pass = 0;
++    int elegido_pid = 0;
++
++    // Inspeccionar una entrada a la vez.
++    // Nunca sostenemos dos locks de proceso simultaneamente.
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++
++      if (p->state == RUNNABLE &&
++          (elegido == 0 || p->stride_pass < menor_pass)) {
++        elegido = p;
++        menor_pass = p->stride_pass;
++        elegido_pid = p->pid;
++      }
++
++      release(&p->lock);
++    }
++
++    if (elegido != 0) {
++      p = elegido;
++      acquire(&p->lock);
++
++      // Otra CPU pudo ejecutar o liberar al candidato.
++      // Revalidar estado, identidad y pass antes del despacho.
++      if (p->state != RUNNABLE ||
++          p->pid != elegido_pid ||
++          p->stride_pass != menor_pass) {
++        release(&p->lock);
++        continue;
++      }
++
++      p->state = RUNNING;
++      sched_dispatch(p);
++      c->proc = p;
++
++      // Aqui solo queda tomado p->lock.
++      swtch(&c->context, &p->context);
++
++      c->proc = 0;
++      found = 1;
++      release(&p->lock);
++    }
++#else
++    // Round Robin original del starter.
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++
++      if (p->state == RUNNABLE) {
+         p->state = RUNNING;
+         sched_dispatch(p);
+         c->proc = p;
+         swtch(&c->context, &p->context);
+ 
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+         c->proc = 0;
+         found = 1;
+       }
++
+       release(&p->lock);
+     }
++#endif
++
+     if (found == 0) {
+-      // nothing to run; stop running on this core until an interrupt.
+       asm volatile("wfi");
+     }
+   }
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 0e3e6b6..b67fdcf 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -24,6 +24,7 @@ struct cpu {
+   struct context context; // swtch() here to enter scheduler().
+   int noff;               // Depth of push_off() nesting.
+   int intena;             // Were interrupts enabled before push_off()?
++  uint64 lottery_rng;     // Estado privado del PRNG de Lottery de esta CPU.
+ };
+ 
+ extern struct cpu cpus[NCPU];
+@@ -107,6 +108,8 @@ struct proc {
+ 
+   // Policy state: add the fields your policies need below this line.
+ 
++  uint64 stride_pass; // Avance acumulado; protegido por p->lock.
++  uint64 stride_resto; // Fraccion pendiente del cobro proporcional.
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+ 
+diff --git a/stress.sc b/stress.sc
+new file mode 100644
+index 0000000..70d0404
+--- /dev/null
++++ b/stress.sc
+@@ -0,0 +1,9 @@
++duration 300
++cpu w=10
++cpu w=1
++io w=1 burst=5 sleep=1
++io w=4 burst=10 sleep=2
++job w=2 work=600 at=50
++job w=1 work=400 at=140
++setw at=100 proc=0 w=2
++setw at=200 proc=1 w=10
+diff --git a/tools/schedsim.py b/tools/schedsim.py
+index 8a1e26a..c6eca97 100644
+--- a/tools/schedsim.py
++++ b/tools/schedsim.py
+@@ -99,7 +99,89 @@ class RoundRobin(Policy):
+         return chosen
+ 
+ 
+-POLICIES = {"rr": RoundRobin}
++class Lottery(Policy):
++    """Lottery: cada ticket del peso original participa en el sorteo."""
++    name = "lottery"
++
++    def tickets(self, p, now):
++        return p.weight
++
++    def pick(self, ready, now):
++        total = sum(self.tickets(p, now) for p in ready)
++        ganador = self.rng.randrange(total)
++        for p in ready:
++            ganador -= self.tickets(p, now)
++            if ganador < 0:
++                return p
++        raise AssertionError("sorteo de lottery sin ganador")
++
++
++class LotteryMejora(Lottery):
++    """Lottery con hasta diez tickets temporales por espera en RUNNABLE."""
++    name = "lottery+mejora"
++
++    def tickets(self, p, now):
++        bonus = min(10, int(max(0.0, now - p.ready_since) // 200.0))
++        return p.weight + bonus
++
++
++class Stride(Policy):
++    """Stride original: cobra un salto completo por turno."""
++    name = "stride"
++    CONSTANTE = 1_000_000
++
++    def __init__(self, rng):
++        super().__init__(rng)
++        self.nivel = 0
++
++    def on_ready(self, p, reason, now):
++        if "stride_pass" not in p.ext or reason == "new":
++            # Un proceso nuevo empieza en el nivel actual.
++            p.ext["stride_pass"] = self.nivel
++        elif reason == "wake":
++            # Dormir no permite acumular crédito ilimitado.
++            # Si tenía un avance mayor, lo conserva.
++            p.ext["stride_pass"] = max(
++                p.ext["stride_pass"], self.nivel
++            )
++
++    def pick(self, ready, now):
++        # En empates, elegir el índice menor hace reproducible
++        # la decisión.
++        elegido = min(
++            ready,
++            key=lambda p: (p.ext["stride_pass"], p.idx)
++        )
++        self.nivel = elegido.ext["stride_pass"]
++        return elegido
++
++    def on_stop(self, p, used_ms, reason, now):
++        # La versión original cobra un turno completo,
++        # aunque el proceso haya usado solo una fracción.
++        salto = self.CONSTANTE // p.weight
++        p.ext["stride_pass"] += salto
++
++    def on_weight(self, p, old, new, now):
++        # El simulador ya actualizó p.weight.
++        # El siguiente cobro utilizará el peso nuevo.
++        # Se conserva el avance acumulado.
++        pass
++
++class StrideMejora(Stride):
++    """Cobra el avance proporcionalmente a la duracion del turno."""
++    name = "stride+mejora"
++
++    def on_stop(self, p, used_ms, reason, now):
++        salto = self.CONSTANTE // p.weight
++        p.ext["stride_pass"] += salto * used_ms / TICK_MS
++
++POLICIES = {
++    "rr": RoundRobin,
++    "lottery": Lottery,
++    "lottery+mejora": LotteryMejora,
++    "stride": Stride,
++    "stride+mejora": StrideMejora,
++}
+ 
+ 
+ def parse(path):
